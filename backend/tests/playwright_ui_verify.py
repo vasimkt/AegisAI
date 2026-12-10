@@ -43,6 +43,8 @@ def run_ui_verification() -> None:
         page.get_by_role("button", name="Sign In to AegisAI").click()
         page.wait_for_url("**/analyst")
         page.get_by_text("Security Analyst Operations Center").wait_for(state="visible", timeout=8000)
+        page.get_by_text("College Website Continuous Security").wait_for(state="visible", timeout=8000)
+        page.get_by_role("tab", name="Correlated Incidents").click()
 
         # Trigger live 3-module attack simulation and verify correlated incident appears
         page.get_by_role("button", name="Simulate Correlated 3-Module Attack").click()

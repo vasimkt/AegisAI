@@ -84,8 +84,8 @@ class _HomeShellState extends State<HomeShell> {
           _liveBannerAlert = items.first as Map<String, dynamic>;
         });
       }
-      if (maxId > since) {
-        await widget.api.setLastSeenAlertId(maxId);
+      if (maxId != since) {
+        await widget.api.setLastSeenAlertId(maxId, forceReset: maxId < since);
       }
       await _loadOverview();
     } catch (_) {

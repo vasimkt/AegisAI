@@ -1,6 +1,10 @@
+import os
 import sys
 from pathlib import Path
 from fastapi.testclient import TestClient
+
+# Always run tests against an isolated test DB so live XAMPP `aegis_ai` remains 100% clean
+os.environ["MYSQL_DATABASE"] = "aegis_ai_test"
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -26,13 +30,14 @@ def test_health_bcrypt_and_jwt_isolation():
         assert body["database_connected"] is True
         assert set(body["models"].keys()) == {"phishing", "intrusion", "log_anomaly"}
 
-        # Verify passwords in MySQL are stored as real bcrypt hashes
+        # Verify passwords in MySQL are stored as real bcrypt hashes & no dummy corporate data exists
         db = SessionLocal()
         try:
             u = db.query(User).filter(User.username == "analyst").first()
             assert u is not None
             assert u.password_hash.startswith("$2")
             assert verify_password("Analyst@123", u.password_hash) is True
+            assert db.query(User).filter(User.username == "alice").first() is None
         finally:
             db.close()
 

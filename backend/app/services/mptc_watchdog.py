@@ -268,7 +268,10 @@ def _scan_mptc_audit_and_rate_limits(db: Session, mptc_path: Optional[Path], sou
             db.add(raw)
             db.flush()
 
-            if is_sensitive:
+            # On initial boot, record historical non-breach dev actions cleanly as RawLog baseline;
+            # raise immediate ML alerts for real auth lockouts/hijacks and all live events going forward.
+            should_alert = is_sensitive and (not is_first_seed or ev_name in ("LOGIN_LOCKOUT", "SESSION_UA_MISMATCH", "LOGIN_FAILED"))
+            if should_alert:
                 pred = predict_log_anomaly({
                     "failed_login_streak": streak,
                     "hour_of_day": hour,
@@ -800,6 +803,7 @@ def _scan_file_integrity(db: Session, mptc_path: Optional[Path], source_id: Opti
 
 
 def _probe_live_http_headers(candidate_urls: List[str]) -> Dict[str, Any]:
+    fallback_4xx: Optional[Dict[str, Any]] = None
     for base_url in candidate_urls:
         parsed = urlparse(base_url)
         host = parsed.hostname or "127.0.0.1"
@@ -813,10 +817,14 @@ def _probe_live_http_headers(candidate_urls: List[str]) -> Dict[str, Any]:
             headers = {k.lower(): v for k, v in resp.getheaders()}
             resp.read(256)
             conn.close()
-            if resp.status < 500:
+            if resp.status < 400:
                 return {"reachable": True, "url": base_url, "status": resp.status, "scheme": parsed.scheme, "headers": headers}
+            if resp.status < 500 and fallback_4xx is None:
+                fallback_4xx = {"reachable": True, "url": base_url, "status": resp.status, "scheme": parsed.scheme, "headers": headers}
         except Exception:
             continue
+    if fallback_4xx is not None:
+        return fallback_4xx
     fallback = candidate_urls[0] if candidate_urls else "http://127.0.0.1"
     return {"reachable": False, "url": fallback, "scheme": urlparse(fallback).scheme or "http", "headers": {}}
 

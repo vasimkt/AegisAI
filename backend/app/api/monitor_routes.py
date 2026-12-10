@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, or_
@@ -100,9 +100,15 @@ def monitor_alerts(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("admin", "analyst")),
 ):
+    max_id = int(db.query(func.max(Alert.id)).scalar() or 0)
     query = db.query(Alert)
     if since_id > 0:
-        query = query.filter(Alert.id > since_id)
+        if since_id > max_id:
+            # Server DB was re-initialized cleanly; catch only alerts from the last 30s
+            recent_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=30)
+            query = query.filter(Alert.detected_at >= recent_cutoff)
+        else:
+            query = query.filter(Alert.id > since_id)
     if module_name:
         query = query.filter(Alert.module_name == module_name)
     if severity:
@@ -123,9 +129,8 @@ def monitor_alerts(
         )
 
     rows = query.order_by(Alert.id.desc()).limit(limit).all()
-    max_id = db.query(func.max(Alert.id)).scalar() or 0
     return {
-        "latest_alert_id": int(max_id),
+        "latest_alert_id": max_id,
         "total": len(rows),
         "items": [_serialize_alert(r) for r in rows],
     }

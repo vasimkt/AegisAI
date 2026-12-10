@@ -15,8 +15,8 @@ import { StatusBadge, formatUtc } from '../components/UiPrimitives';
 import { apiRequest } from '../lib/api';
 
 const ADMIN_TABS = [
-  { id: 'sources', label: 'Log Sources', icon: Database },
   { id: 'mptc', label: 'MPTC Watchdog', icon: Globe },
+  { id: 'sources', label: 'Log Sources', icon: Database },
   { id: 'users', label: 'User Management', icon: Users },
   { id: 'rules', label: 'Rules & Thresholds', icon: Sliders },
   { id: 'reports', label: 'Security Reports & AI', icon: FileBarChart2 },
@@ -24,7 +24,7 @@ const ADMIN_TABS = [
 ];
 
 export default function AdminDashboardPage() {
-  const [tab, setTab] = useState('sources');
+  const [tab, setTab] = useState('mptc');
   const [sources, setSources] = useState([]);
   const [users, setUsers] = useState([]);
   const [rules, setRules] = useState([]);

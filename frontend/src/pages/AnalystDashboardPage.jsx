@@ -27,8 +27,8 @@ import {
 import { apiRequest } from '../lib/api';
 
 const TABS = [
-  { id: 'incidents', label: 'Correlated Incidents', icon: Layers },
   { id: 'mptc', label: 'MPTC Live Monitor', icon: Globe },
+  { id: 'incidents', label: 'Correlated Incidents', icon: Layers },
   { id: 'alerts', label: 'Live Alerts (Grouped)', icon: AlertOctagon },
   { id: 'logs', label: 'Log Explorer', icon: FileSearch },
   { id: 'intrusions', label: 'Network Intrusions', icon: Network },
@@ -36,7 +36,7 @@ const TABS = [
 ];
 
 export default function AnalystDashboardPage() {
-  const [tab, setTab] = useState('incidents');
+  const [tab, setTab] = useState('mptc');
   const [overview, setOverview] = useState(null);
   const [incidents, setIncidents] = useState([]);
   const [alertsData, setAlertsData] = useState({ items: [], grouped_by_attack_type: [] });

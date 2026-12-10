@@ -63,8 +63,8 @@ class AegisApiClient {
     await prefs.setString(_keyServerUrl, baseUrl);
   }
 
-  Future<void> setLastSeenAlertId(int id) async {
-    if (id <= lastSeenAlertId) return;
+  Future<void> setLastSeenAlertId(int id, {bool forceReset = false}) async {
+    if (!forceReset && id <= lastSeenAlertId) return;
     lastSeenAlertId = id;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_keyLastAlertId, id);
