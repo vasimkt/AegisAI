@@ -10,7 +10,7 @@ void main() {
 
     expect(find.text('AegisAI Mobile SOC'), findsOneWidget);
     expect(find.text('Security Sign In'), findsOneWidget);
-    expect(find.textContaining('Administrator'), findsOneWidget);
-    expect(find.textContaining('Security Analyst'), findsOneWidget);
+    expect(find.text('Administrator\n(admin)'), findsOneWidget);
+    expect(find.text('Security Analyst\n(analyst)'), findsOneWidget);
   });
 }
