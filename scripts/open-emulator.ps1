@@ -47,7 +47,7 @@ $apk = $apkCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($apk) {
     Write-Host "Installing AegisAI APK from $apk..." -ForegroundColor Cyan
     & $AdbExe install -r $apk
-    & $AdbExe shell monkey -p edu.mptc.aegis.aegisai_mobile -c android.intent.category.LAUNCHER 1 2>$null | Out-Null
+    & $AdbExe shell am start -n edu.mptc.aegis.aegisai_mobile/.MainActivity | Out-Null
     Write-Host "[OK] AegisAI SOC launched! Server URL: http://10.0.2.2:8000" -ForegroundColor Green
 } else {
     Write-Host "Emulator ready! Place app-release.apk in Downloads (from GitHub Actions) and re-run this script, or open Chrome in Android at http://10.0.2.2:8000." -ForegroundColor Yellow
