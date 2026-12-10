@@ -52,11 +52,13 @@ Tested for **Ubuntu 22.04 LTS**, Apache 2.4 (`PHP 8.4`), MySQL 8.0 (`mptcadmn`),
    .\scripts\setup-lab.ps1
    .\scripts\start-aegisai.ps1
    ```
-2. **Build portable Android APK on a Windows Lab PC (without Smart App Control blocking Flutter):**
-   ```powershell
-   .\scripts\build-apk-lab.ps1
-   ```
-   Install `mobile\build\app\outputs\flutter-apk\app-release.apk` onto any Android phone (`adb install -r ...` or file transfer), tap **Change** on the Server Address card, and enter `http://<UBUNTU-SERVER-IP>:8000` (or `http://<WINDOWS-PC-LAN-IP>:8000`).
+2. **Build portable Android APK on a Windows Lab PC (without Smart App Control blocking Flutter) or GitHub Actions:**
+   * **On Windows Lab PC:**
+     ```powershell
+     .\scripts\build-apk-lab.ps1
+     ```
+   * **Via GitHub Actions (automatic on push to `main`, or trigger under Actions -> *Build AegisAI Android APK*):** download `aegisai-mobile-apk` (`app-release.apk`), then drag-drop it onto Android Emulator or run `adb install -r path\to\app-release.apk`.
+   Install `mobile\build\app\outputs\flutter-apk\app-release.apk` onto any Android phone (`adb install -r ...` or file transfer), tap **Change** on the Server Address card, and enter `http://<UBUNTU-SERVER-IP>:8000` (or `http://10.0.2.2:8000` inside Android Emulator).
 3. **iOS / iPhone:** Open `mobile/` in Xcode on macOS, build/run onto an iPhone or Simulator, and point Server Address to `http://<UBUNTU-SERVER-IP>:8000`.
 
 ## Automated Tests
