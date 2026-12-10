@@ -215,3 +215,32 @@ def test_mptc_integrated_watchdog_and_monitor_rbac():
         reb = client.post("/api/admin/mptc/rebaseline", headers={"Authorization": f"Bearer {t_admin}"})
         assert reb.status_code == 200
         assert reb.json()["rebaselined"] >= 5
+
+
+def test_ubuntu_php_config_parser_and_db_auto_discovery(tmp_path):
+    from app.core.config import Settings, parse_mptc_php_config
+
+    fake_mptc = tmp_path / "mptc-main-project"
+    (fake_mptc / "data").mkdir(parents=True)
+    cfg_dir = fake_mptc / "admin" / "includes"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.php").write_text(
+        "<?php\n"
+        "define('DB_HOST', '127.0.0.1');\n"
+        "define('DB_PORT', '3306');\n"
+        "define('DB_NAME', 'mptcadmn');\n"
+        "define('DB_USER', 'mptcadmn');\n"
+        "define('DB_PASS', 'CollegeSecret#1');\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_mptc_php_config(fake_mptc)
+    assert parsed["DB_NAME"] == "mptcadmn"
+    assert parsed["DB_USER"] == "mptcadmn"
+
+    s = Settings(mptc_project_path=str(fake_mptc), mptc_mysql_database="", mptc_mysql_user="")
+    eff = s.effective_mptc_mysql_config
+    assert eff["database"] == "mptcadmn"
+    assert eff["user"] == "mptcadmn"
+    assert eff["password"] == "CollegeSecret#1"
+    assert eff["from_php_config"] is True

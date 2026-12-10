@@ -1,7 +1,9 @@
 import hashlib
 import http.client
 import json
+import os
 import re
+import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -317,139 +319,157 @@ def _scan_mptc_audit_and_rate_limits(db: Session, mptc_path: Optional[Path], sou
 
 
 def _scan_apache_logs(db: Session, apache_dir: Optional[Path], source_id: Optional[int]) -> Dict[str, Any]:
-    summary = {"lines_scanned": 0, "threats_detected": 0}
+    summary: Dict[str, Any] = {"lines_scanned": 0, "threats_detected": 0, "readable": True, "log_path": None}
     if not apache_dir:
+        summary["readable"] = False
         return summary
 
     offsets: Dict[str, int] = dict(_get_state(db, "mptc_apache_offsets", {}) or {})
     access_log = apache_dir / "access.log"
+    if not access_log.is_file() and (apache_dir / "other_vhosts_access.log").is_file():
+        access_log = apache_dir / "other_vhosts_access.log"
     ip_errors: Dict[str, int] = {}
 
-    if access_log.is_file():
-        size = access_log.stat().st_size
-        key = "access.log"
-        prev = offsets.get(key)
-        if prev is None:
-            prev = max(0, size - 65536)
-        elif prev > size:
-            prev = 0
+    try:
+        exists = access_log.is_file()
+    except OSError:
+        exists = False
 
-        if size > prev:
-            with access_log.open("rb") as fh:
-                fh.seek(prev)
-                chunk = fh.read(262144)
-                new_pos = fh.tell()
-            offsets[key] = new_pos
-            text = chunk.decode("utf-8", errors="ignore")
-            for line in text.splitlines():
-                summary["lines_scanned"] += 1
-                m = APACHE_LOG_RE.match(line)
-                if not m:
-                    continue
-                ip = m.group("ip")
-                path = m.group("path")
-                status_code = int(m.group("status"))
-                if status_code in (403, 404, 500):
-                    ip_errors[ip] = ip_errors.get(ip, 0) + 1
+    if exists:
+        summary["log_path"] = str(access_log)
+        try:
+            size = access_log.stat().st_size
+            key = access_log.name
+            prev = offsets.get(key)
+            if prev is None:
+                prev = max(0, size - 65536)
+            elif prev > size:
+                prev = 0
 
-                if "/mptc-project" not in path and "mptc" not in line.lower() and status_code < 400:
-                    continue
+            if size > prev:
+                with access_log.open("rb") as fh:
+                    fh.seek(prev)
+                    chunk = fh.read(262144)
+                    new_pos = fh.tell()
+                offsets[key] = new_pos
+                text = chunk.decode("utf-8", errors="ignore")
+                for line in text.splitlines():
+                    summary["lines_scanned"] += 1
+                    m = APACHE_LOG_RE.match(line)
+                    if not m:
+                        continue
+                    ip = m.group("ip")
+                    path = m.group("path")
+                    status_code = int(m.group("status"))
+                    if status_code in (403, 404, 500):
+                        ip_errors[ip] = ip_errors.get(ip, 0) + 1
 
-                for label, rx, base_risk in WEB_ATTACK_RULES:
-                    if rx.search(path):
+                    if "/mptc-" not in path and "mptc" not in line.lower() and status_code < 400:
+                        continue
+
+                    for label, rx, base_risk in WEB_ATTACK_RULES:
+                        if rx.search(path):
+                            pred = predict_intrusion({
+                                "protocol_type": "tcp",
+                                "service": "http",
+                                "duration": 0.4,
+                                "src_bytes": float(len(path) * 4),
+                                "dst_bytes": 512.0,
+                                "count": 28,
+                                "srv_count": 20,
+                                "serror_rate": 0.1,
+                                "rerror_rate": 0.65 if status_code >= 400 else 0.15,
+                                "same_srv_rate": 0.9,
+                                "dst_host_count": 12,
+                                "failed_logins": 0,
+                                "port_scan_ratio": 0.35,
+                            })
+                            risk = max(int(pred["risk_score"]), base_risk)
+                            raw = RawLog(
+                                source_id=source_id,
+                                actor_user="web_client",
+                                device_name="mptc-apache-httpd",
+                                source_ip=ip[:64],
+                                dest_ip="127.0.0.1",
+                                event_type="apache_web_attack",
+                                log_level="CRITICAL" if risk >= 85 else "WARN",
+                                message=f"Apache HTTP probe ({status_code}) {m.group('method')} {path[:300]} from {ip}",
+                                payload_json={"attack": label, "status": status_code, "path": path[:400]},
+                            )
+                            db.add(raw)
+                            db.flush()
+                            correlate_and_store_detection(
+                                db,
+                                module_name="intrusion",
+                                attack_type=label,
+                                risk_score=risk,
+                                confidence=max(int(pred["confidence"]), 89),
+                                title=f"{label} against MPTC web portal from {ip}",
+                                short_reason=f"HTTP {m.group('method')} {path[:120]} returned {status_code}.",
+                                actor_user="",
+                                device_name="mptc-apache-httpd",
+                                source_ip=ip,
+                                evidence={"http_status": status_code, "path": path[:240], "rule": label},
+                                source_id=source_id,
+                                raw_log_id=raw.id,
+                            )
+                            summary["threats_detected"] += 1
+                            break
+
+                for ip, err_cnt in ip_errors.items():
+                    if err_cnt >= 12:
                         pred = predict_intrusion({
                             "protocol_type": "tcp",
                             "service": "http",
-                            "duration": 0.4,
-                            "src_bytes": float(len(path) * 4),
-                            "dst_bytes": 512.0,
-                            "count": 28,
-                            "srv_count": 20,
-                            "serror_rate": 0.1,
-                            "rerror_rate": 0.65 if status_code >= 400 else 0.15,
-                            "same_srv_rate": 0.9,
-                            "dst_host_count": 12,
+                            "duration": 2.0,
+                            "src_bytes": 1200.0,
+                            "dst_bytes": 0.0,
+                            "count": err_cnt * 6,
+                            "srv_count": err_cnt,
+                            "serror_rate": 0.35,
+                            "rerror_rate": 0.88,
+                            "same_srv_rate": 0.12,
+                            "dst_host_count": min(255, err_cnt * 10),
                             "failed_logins": 0,
-                            "port_scan_ratio": 0.35,
+                            "port_scan_ratio": 0.9,
                         })
-                        risk = max(int(pred["risk_score"]), base_risk)
-                        raw = RawLog(
-                            source_id=source_id,
-                            actor_user="web_client",
-                            device_name="mptc-apache-httpd",
-                            source_ip=ip[:64],
-                            dest_ip="127.0.0.1",
-                            event_type="apache_web_attack",
-                            log_level="CRITICAL" if risk >= 85 else "WARN",
-                            message=f"Apache HTTP probe ({status_code}) {m.group('method')} {path[:300]} from {ip}",
-                            payload_json={"attack": label, "status": status_code, "path": path[:400]},
-                        )
-                        db.add(raw)
-                        db.flush()
                         correlate_and_store_detection(
                             db,
                             module_name="intrusion",
-                            attack_type=label,
-                            risk_score=risk,
-                            confidence=max(int(pred["confidence"]), 89),
-                            title=f"{label} against MPTC web portal from {ip}",
-                            short_reason=f"HTTP {m.group('method')} {path[:120]} returned {status_code}.",
-                            actor_user="",
+                            attack_type="Probe / Port Scan",
+                            risk_score=max(int(pred["risk_score"]), 76),
+                            confidence=max(int(pred["confidence"]), 85),
+                            title=f"Directory / endpoint scanning burst ({err_cnt} HTTP errors) from {ip}",
+                            short_reason=f"IP {ip} triggered {err_cnt} 403/404/500 responses on Apache.",
                             device_name="mptc-apache-httpd",
                             source_ip=ip,
-                            evidence={"http_status": status_code, "path": path[:240], "rule": label},
+                            evidence={"http_error_burst": err_cnt},
                             source_id=source_id,
-                            raw_log_id=raw.id,
                         )
                         summary["threats_detected"] += 1
-                        break
-
-            for ip, err_cnt in ip_errors.items():
-                if err_cnt >= 12:
-                    pred = predict_intrusion({
-                        "protocol_type": "tcp",
-                        "service": "http",
-                        "duration": 2.0,
-                        "src_bytes": 1200.0,
-                        "dst_bytes": 0.0,
-                        "count": err_cnt * 6,
-                        "srv_count": err_cnt,
-                        "serror_rate": 0.35,
-                        "rerror_rate": 0.88,
-                        "same_srv_rate": 0.12,
-                        "dst_host_count": min(255, err_cnt * 10),
-                        "failed_logins": 0,
-                        "port_scan_ratio": 0.9,
-                    })
-                    correlate_and_store_detection(
-                        db,
-                        module_name="intrusion",
-                        attack_type="Probe / Port Scan",
-                        risk_score=max(int(pred["risk_score"]), 76),
-                        confidence=max(int(pred["confidence"]), 85),
-                        title=f"Directory / endpoint scanning burst ({err_cnt} HTTP errors) from {ip}",
-                        short_reason=f"IP {ip} triggered {err_cnt} 403/404/500 responses on Apache.",
-                        device_name="mptc-apache-httpd",
-                        source_ip=ip,
-                        evidence={"http_error_burst": err_cnt},
-                        source_id=source_id,
-                    )
-                    summary["threats_detected"] += 1
-        else:
-            offsets[key] = size
+            else:
+                offsets[key] = size
+        except PermissionError:
+            summary["readable"] = False
+        except OSError:
+            summary["readable"] = False
+    else:
+        summary["readable"] = False
 
     _bump_source(db, source_id, summary["threats_detected"])
     _set_state(db, "mptc_apache_offsets", offsets)
     return summary
 
 
-def _scan_mptc_mysql(db: Session, source_id: Optional[int]) -> Dict[str, Any]:
+def _scan_mptc_mysql(db: Session, mptc_path: Optional[Path], source_id: Optional[int]) -> Dict[str, Any]:
+    db_name = str(get_settings().effective_mptc_mysql_config["database"])
     snapshot: Dict[str, Any] = {
         "connected": False,
-        "database": get_settings().mptc_mysql_database,
+        "database": db_name,
         "counts": {},
         "recent_logins": [],
         "recent_exam_audits": [],
+        "json_sync_drift": None,
         "phishing_flags": 0,
         "anomalies": 0,
     }
@@ -592,11 +612,11 @@ def _scan_mptc_mysql(db: Session, source_id: Optional[int]) -> Dict[str, Any]:
                             attack_type="Database Mass Deletion Anomaly",
                             risk_score=91,
                             confidence=94,
-                            title=f"Sudden row drop in mptc_vadakara.{check_tbl} ({old_v} -> {new_v})",
+                            title=f"Sudden row drop in {db_name}.{check_tbl} ({old_v} -> {new_v})",
                             short_reason=f"Critical data integrity drop detected across {check_tbl}.",
                             actor_user="mysql_monitor",
                             device_name="mptc-mysql-db",
-                            evidence={"table": check_tbl, "previous": old_v, "current": new_v},
+                            evidence={"database": db_name, "table": check_tbl, "previous": old_v, "current": new_v},
                             source_id=source_id,
                         )
                 old_adm = int(prev_counts.get("active_admins", 0) or 0)
@@ -610,13 +630,29 @@ def _scan_mptc_mysql(db: Session, source_id: Optional[int]) -> Dict[str, Any]:
                         risk_score=86,
                         confidence=90,
                         title=f"New active admin account created in MPTC DB ({old_adm} -> {new_adm})",
-                        short_reason="Admin account count increased in mptc_vadakara.users; verify authorization.",
+                        short_reason=f"Admin account count increased in {db_name}.users; verify authorization.",
                         actor_user="mysql_monitor",
                         device_name="mptc-mysql-db",
-                        evidence={"previous_admins": old_adm, "current_admins": new_adm},
+                        evidence={"database": db_name, "previous_admins": old_adm, "current_admins": new_adm},
                         source_id=source_id,
                     )
             _set_state(db, "mptc_db_counts", counts)
+
+            # Check JSON fallback store vs MySQL parity (catches silent dbRunSync failures)
+            if mptc_path:
+                users_json = _read_php_guarded_json(mptc_path / "data" / "users.json.php")
+                if isinstance(users_json, dict):
+                    j_students = len(users_json.get("students") or [])
+                    j_teachers = len(users_json.get("teachers") or [])
+                    m_students = int(counts.get("students", 0))
+                    m_teachers = int(counts.get("teachers", 0))
+                    snapshot["json_sync_drift"] = {
+                        "students_json": j_students,
+                        "students_mysql": m_students,
+                        "teachers_json": j_teachers,
+                        "teachers_mysql": m_teachers,
+                        "in_sync": (j_students == m_students and j_teachers == m_teachers),
+                    }
     finally:
         conn.close()
 
@@ -763,22 +799,51 @@ def _scan_file_integrity(db: Session, mptc_path: Optional[Path], source_id: Opti
     return summary
 
 
-def _probe_live_http_headers(base_url: str) -> Dict[str, Any]:
-    parsed = urlparse(base_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    path = parsed.path or "/"
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    try:
-        conn = conn_cls(host, port=port, timeout=1.5)
-        conn.request("GET", path)
-        resp = conn.getresponse()
-        headers = {k.lower(): v for k, v in resp.getheaders()}
-        resp.read(256)
-        conn.close()
-        return {"reachable": True, "status": resp.status, "scheme": parsed.scheme, "headers": headers}
-    except Exception as exc:
-        return {"reachable": False, "scheme": parsed.scheme, "error": str(exc)[:140], "headers": {}}
+def _probe_live_http_headers(candidate_urls: List[str]) -> Dict[str, Any]:
+    for base_url in candidate_urls:
+        parsed = urlparse(base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        try:
+            conn = conn_cls(host, port=port, timeout=1.2)
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            resp.read(256)
+            conn.close()
+            if resp.status < 500:
+                return {"reachable": True, "url": base_url, "status": resp.status, "scheme": parsed.scheme, "headers": headers}
+        except Exception:
+            continue
+    fallback = candidate_urls[0] if candidate_urls else "http://127.0.0.1"
+    return {"reachable": False, "url": fallback, "scheme": urlparse(fallback).scheme or "http", "headers": {}}
+
+
+def _check_posix_permissions(mptc_path: Optional[Path]) -> Dict[str, Any]:
+    if os.name == "nt" or not mptc_path:
+        return {"applicable": False, "world_writable": [], "world_readable_secrets": []}
+    ww: List[str] = []
+    wr_secret: List[str] = []
+    for rel in ("data", "uploads", "uploads/students", "uploads/teachers", "data/users.json.php", "data/audit_log.json.php"):
+        p = mptc_path / rel
+        if p.exists():
+            try:
+                mode = stat.S_IMODE(p.stat().st_mode)
+                if mode & stat.S_IWOTH:
+                    ww.append(f"{rel} ({oct(mode)[-3:]})")
+            except OSError:
+                pass
+    cfg = mptc_path / "admin" / "includes" / "config.php"
+    if cfg.is_file():
+        try:
+            mode = stat.S_IMODE(cfg.stat().st_mode)
+            if mode & stat.S_IROTH:
+                wr_secret.append(f"admin/includes/config.php ({oct(mode)[-3:]})")
+        except OSError:
+            pass
+    return {"applicable": True, "world_writable": ww, "world_readable_secrets": wr_secret}
 
 
 def _upsert_advisory(
@@ -826,13 +891,33 @@ def _upsert_advisory(
         ))
 
 
-def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summary: Dict[str, Any]) -> Dict[str, Any]:
+def _run_security_posture_audit(
+    db: Session,
+    mptc_path: Optional[Path],
+    fim_summary: Dict[str, Any],
+    mysql_res: Dict[str, Any],
+    apache_res: Dict[str, Any],
+) -> Dict[str, Any]:
     settings = get_settings()
-    http_info = _probe_live_http_headers(settings.mptc_base_url)
+    http_info = _probe_live_http_headers(settings.candidate_mptc_urls)
+    mptc_db_cfg = settings.effective_mptc_mysql_config
+    posix_perm = _check_posix_permissions(mptc_path)
 
     data_ht = (mptc_path / "data" / ".htaccess").read_text(encoding="utf-8", errors="ignore") if mptc_path and (mptc_path / "data" / ".htaccess").is_file() else ""
     upload_ht = (mptc_path / "uploads" / ".htaccess").read_text(encoding="utf-8", errors="ignore") if mptc_path and (mptc_path / "uploads" / ".htaccess").is_file() else ""
     auth_php = (mptc_path / "includes" / "auth.php").read_text(encoding="utf-8", errors="ignore") if mptc_path and (mptc_path / "includes" / "auth.php").is_file() else ""
+
+    sync_drift = mysql_res.get("json_sync_drift")
+    sync_status = "pass" if (sync_drift and sync_drift.get("in_sync")) else ("warn" if sync_drift else "pass")
+    sync_val = (
+        f"JSON vs MySQL aligned ({sync_drift['students_mysql']} students, {sync_drift['teachers_mysql']} teachers)"
+        if (sync_drift and sync_drift.get("in_sync"))
+        else (
+            f"Drift detected: students JSON={sync_drift['students_json']} vs DB={sync_drift['students_mysql']}"
+            if sync_drift
+            else "Verified when MPTC MySQL is reachable"
+        )
+    )
 
     checks = [
         {
@@ -844,7 +929,7 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
             "current_value": "HTTP direct access blocked" if "Require all denied" in data_ht else "Missing deny directive",
             "recommendation": "Ensure Apache AllowOverride All is enabled so data/.htaccess blocks direct browser reads to rate_limits & audit logs.",
             "impact": "Prevents outsiders from downloading user hashes or security logs directly.",
-            "auto_fix_hint": "Keep `Require all denied` in mptc-project/data/.htaccess and verify httpd.conf AllowOverride.",
+            "auto_fix_hint": "Keep `Require all denied` in data/.htaccess and verify Apache AllowOverride.",
         },
         {
             "check_code": "MPTC-UPLOAD-EXEC",
@@ -874,7 +959,7 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
             "title": "Enable HTTPS / TLS before deploying on college Wi-Fi/LAN",
             "severity": "high",
             "computed_status": "pass" if http_info.get("scheme") == "https" else "warn",
-            "current_value": f"Portal URL uses {http_info.get('scheme', 'http').upper()} ({settings.mptc_base_url})",
+            "current_value": f"Portal URL uses {http_info.get('scheme', 'http').upper()} ({http_info.get('url')})",
             "recommendation": "When exposing MPTC on the college LAN, configure Apache SSL (port 443) so logins and CSRF cookies travel encrypted.",
             "impact": "Protects student/faculty passwords and session cookies from Wi-Fi sniffing.",
             "auto_fix_hint": "Enable Apache mod_ssl with an internal college CA/TLS certificate.",
@@ -882,13 +967,13 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
         {
             "check_code": "MPTC-DB-ROOT-PASS",
             "category": "Database Security",
-            "title": "Dedicated MySQL credentials instead of blank XAMPP root",
+            "title": "Dedicated MySQL credentials instead of blank root",
             "severity": "high",
-            "computed_status": "pass" if settings.effective_mptc_mysql_config["password"] else "warn",
-            "current_value": "Custom DB password configured" if settings.effective_mptc_mysql_config["password"] else "MySQL root uses empty password",
-            "recommendation": "Set a strong MySQL password or dedicated `mptc_app` / `aegis_ro` MySQL user before college lab presentation.",
+            "computed_status": "pass" if (mptc_db_cfg.get("password") and str(mptc_db_cfg.get("user")) != "root") else ("warn" if mptc_db_cfg.get("password") or str(mptc_db_cfg.get("user")) != "root" else "warn"),
+            "current_value": f"Using MySQL user '{mptc_db_cfg.get('user')}' on DB '{mptc_db_cfg.get('database')}' ({'password set' if mptc_db_cfg.get('password') else 'empty password'})",
+            "recommendation": "Use a strong password-protected non-root MySQL account (e.g. 'mptcadmn' in admin/includes/config.php) across all servers.",
             "impact": "Prevents unauthorized LAN access to marks, students, and examination tables.",
-            "auto_fix_hint": "Create a least-privilege MySQL account and update AegisAI .env MYSQL_PASSWORD.",
+            "auto_fix_hint": "Configure passworded non-root MySQL credentials in config.php & AegisAI .env.",
         },
         {
             "check_code": "MPTC-HTTP-HEADERS",
@@ -901,13 +986,13 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
                 else ("warn" if http_info.get("reachable") or "X-Frame-Options: DENY" in auth_php else "fail")
             ),
             "current_value": (
-                f"Live HTTP {http_info.get('status')} headers verified"
+                f"Live HTTP {http_info.get('status')} headers checked at {http_info.get('url')}"
                 if http_info.get("reachable")
                 else ("Headers enforced on PHP endpoints (Apache HTTP offline)" if "X-Frame-Options: DENY" in auth_php else "Apache unreachable")
             ),
             "recommendation": "Ensure static HTML routes also receive X-Frame-Options & X-Content-Type-Options via Apache httpd.conf or PHP wrapper.",
             "impact": "Defends college portal users against clickjacking and MIME-sniffing.",
-            "auto_fix_hint": "Start XAMPP Apache to monitor live header compliance continuously.",
+            "auto_fix_hint": "Keep Apache mod_headers active so security headers apply globally.",
         },
         {
             "check_code": "MPTC-SESSION-UA",
@@ -935,7 +1020,49 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
             "impact": "Detects defacement, hidden backdoors, and unauthorized PHP edits.",
             "auto_fix_hint": "Use AegisAI File Integrity tab to verify modified SHA-256 hashes.",
         },
+        {
+            "check_code": "MPTC-DB-SYNC-PARITY",
+            "category": "Data Integrity",
+            "title": "JSON store vs MySQL registration sync parity",
+            "severity": "high",
+            "computed_status": sync_status,
+            "current_value": sync_val,
+            "recommendation": "Detects silent MySQL sync errors where JSON stores record a student/staff member without persisting to MySQL.",
+            "impact": "Prevents missing student records in timetables, attendance, and exam seating.",
+            "auto_fix_hint": "Verify admin/includes/config.php credentials and data/ write state if drift appears.",
+        },
     ]
+
+    if posix_perm["applicable"]:
+        ww_list = posix_perm["world_writable"]
+        wr_cfg = posix_perm["world_readable_secrets"]
+        checks.append({
+            "check_code": "MPTC-POSIX-PERMS",
+            "category": "Linux Permissions",
+            "title": "Harden world-writable (777) data/ & uploads/ permissions on Ubuntu",
+            "severity": "critical",
+            "computed_status": "fail" if ww_list else ("warn" if wr_cfg else "pass"),
+            "current_value": (
+                f"World-writable (777): {', '.join(ww_list[:3])}"
+                if ww_list
+                else (f"World-readable config: {', '.join(wr_cfg)}" if wr_cfg else "Linux permissions hardened (no 777 detected)")
+            ),
+            "recommendation": "World-writable 777 lets any local Ubuntu shell user tamper with audit_log/users.json.php or drop files into uploads/. Ask server admin to switch to www-data group permissions.",
+            "impact": "Stops privilege tampering and unauthorized reads of admin/includes/config.php DB passwords.",
+            "auto_fix_hint": "Ask admin with sudo: `sudo chown -R mptcadmn:www-data data uploads && sudo chmod -R 770 data uploads && sudo chmod 640 admin/includes/config.php`.",
+        })
+        if not apache_res.get("readable", True):
+            checks.append({
+                "check_code": "MPTC-APACHE-LOG-ACCESS",
+                "category": "Linux Telemetry",
+                "title": "Allow non-root AegisAI read access to Ubuntu Apache logs",
+                "severity": "medium",
+                "computed_status": "warn",
+                "current_value": "Non-root user lacks read access to /var/log/apache2/access.log",
+                "recommendation": "AegisAI still monitors MPTC audit logs, MySQL, HTTP headers, & files without sudo; grant `adm` group read access for live Apache SQLi/XSS log tailing.",
+                "impact": "Unlocks raw Apache HTTP scanner & SQL injection burst detection.",
+                "auto_fix_hint": "Ask admin with sudo: `sudo usermod -aG adm mptcadmn` (then re-login).",
+            })
 
     for item in checks:
         _upsert_advisory(db, **item)
@@ -943,7 +1070,7 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
 
     all_adv = db.query(SecurityAdvisory).all()
     if not all_adv:
-        return {"security_score": 100, "http_reachable": bool(http_info.get("reachable"))}
+        return {"security_score": 100, "http_reachable": bool(http_info.get("reachable")), "active_url": http_info.get("url")}
 
     weights = {"critical": 22, "high": 14, "medium": 8, "low": 4}
     penalty = 0
@@ -956,7 +1083,7 @@ def _run_security_posture_audit(db: Session, mptc_path: Optional[Path], fim_summ
         elif a.status == "acknowledged":
             penalty += int(w * 0.2)
     score = max(0, min(100, 100 - penalty))
-    return {"security_score": score, "http_reachable": bool(http_info.get("reachable"))}
+    return {"security_score": score, "http_reachable": bool(http_info.get("reachable")), "active_url": http_info.get("url")}
 
 
 def run_mptc_watchdog_cycle(db: Session, *, trigger: str = "auto", triggered_by: Optional[User] = None) -> Dict[str, Any]:
@@ -968,9 +1095,9 @@ def run_mptc_watchdog_cycle(db: Session, *, trigger: str = "auto", triggered_by:
 
         audit_res = _scan_mptc_audit_and_rate_limits(db, mptc_path, auth_src_id)
         apache_res = _scan_apache_logs(db, apache_dir, web_src_id)
-        mysql_res = _scan_mptc_mysql(db, web_src_id)
+        mysql_res = _scan_mptc_mysql(db, mptc_path, web_src_id)
         fim_res = _scan_file_integrity(db, mptc_path, web_src_id)
-        posture_res = _run_security_posture_audit(db, mptc_path, fim_res)
+        posture_res = _run_security_posture_audit(db, mptc_path, fim_res, mysql_res, apache_res)
 
         last_run = {
             "last_scan_at": utc_now().isoformat() + "Z",
@@ -978,6 +1105,7 @@ def run_mptc_watchdog_cycle(db: Session, *, trigger: str = "auto", triggered_by:
             "mptc_path_found": str(mptc_path) if mptc_path else None,
             "apache_log_dir_found": str(apache_dir) if apache_dir else None,
             "apache_http_reachable": posture_res["http_reachable"],
+            "active_url": posture_res.get("active_url"),
             "security_score": posture_res["security_score"],
             "audit_scan": audit_res,
             "apache_scan": apache_res,
@@ -1065,7 +1193,7 @@ def get_mptc_live_snapshot(db: Session) -> Dict[str, Any]:
     return {
         "monitor_enabled": settings.mptc_monitor_enabled,
         "poll_interval_seconds": settings.mptc_poll_interval_seconds,
-        "mptc_base_url": settings.mptc_base_url,
+        "mptc_base_url": last_run.get("active_url") or settings.mptc_base_url or "http://127.0.0.1/mptcadmn/mptc-main-project",
         "last_run": last_run,
         "security_score": last_run.get("security_score", 85),
         "fim_summary": {

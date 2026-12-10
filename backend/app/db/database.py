@@ -21,10 +21,19 @@ def ensure_database_exists() -> None:
     )
     try:
         with conn.cursor() as cursor:
-            cursor.execute(
-                f"CREATE DATABASE IF NOT EXISTS `{settings.mysql_database}` "
-                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-            )
+            try:
+                cursor.execute(
+                    f"CREATE DATABASE IF NOT EXISTS `{settings.mysql_database}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+                )
+            except pymysql.err.OperationalError as exc:
+                # Non-root Ubuntu MySQL accounts (e.g. mptcadmn) may only own pre-created DBs
+                if exc.args and exc.args[0] in (1044, 1045):
+                    cursor.execute("SHOW DATABASES LIKE %s", (settings.mysql_database,))
+                    if not cursor.fetchone():
+                        raise
+                else:
+                    raise
     finally:
         conn.close()
 

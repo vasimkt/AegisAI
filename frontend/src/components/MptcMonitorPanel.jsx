@@ -147,9 +147,12 @@ export default function MptcMonitorPanel({ isAdmin = false, onNotice }) {
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3">
             <p className="text-[11px] uppercase text-slate-400">MySQL &amp; Apache</p>
             <p className="mt-1 text-sm font-bold text-white">
-              DB {mysqlSnap.connected ? 'Live' : 'Offline'}
+              {mysqlSnap.database || 'DB'} {mysqlSnap.connected ? 'Live' : 'Offline'}
             </p>
-            <p className="text-[11px] text-slate-400">HTTP {lastRun.apache_http_reachable ? 'Online' : 'Offline'}</p>
+            <p className="text-[11px] text-slate-400">
+              HTTP {lastRun.apache_http_reachable ? 'Online' : 'Offline'}
+              {mysqlSnap.json_sync_drift ? (mysqlSnap.json_sync_drift.in_sync ? ' · Sync OK' : ' · Sync Drift!') : ''}
+            </p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3">
             <p className="text-[11px] uppercase text-slate-400">Exams &amp; Materials</p>
