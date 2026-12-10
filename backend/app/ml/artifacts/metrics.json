@@ -1,0 +1,23 @@
+{
+  "phishing": {
+    "dataset": "phishing_dataset.csv (PhishTank/UCI schema)",
+    "samples": 2400,
+    "accuracy": 1.0,
+    "f1_score": 1.0,
+    "algorithm": "Lexical RandomForest + Char-Ngram TF-IDF LogisticRegression"
+  },
+  "intrusion": {
+    "dataset": "intrusion_dataset.csv (NSL-KDD/CIC-IDS schema)",
+    "samples": 3000,
+    "accuracy": 1.0,
+    "f1_score": 1.0,
+    "algorithm": "ColumnTransformer + RandomForestClassifier"
+  },
+  "log_anomaly": {
+    "dataset": "log_anomaly_dataset.csv (Auth/Endpoint/Host schema)",
+    "samples": 2500,
+    "accuracy": 1.0,
+    "f1_score": 1.0,
+    "algorithm": "RandomForestClassifier + IsolationForest Outlier Scorer"
+  }
+}
