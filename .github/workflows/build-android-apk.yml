@@ -3,9 +3,6 @@ name: Build AegisAI Android APK
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'mobile/**'
-      - '.github/workflows/build-android-apk.yml'
   workflow_dispatch:
 
 jobs:
